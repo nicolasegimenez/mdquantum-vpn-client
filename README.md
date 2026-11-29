@@ -55,8 +55,8 @@ For additional crypto-agility, the project may integrate:
 
 - **SOCKS5 Proxy** — Routes TCP `CONNECT` requests through the TLS tunnel.
 - **TUN Interface** — A prototype source file exists but is not integrated; the client does not redirect device traffic.
-- **Custom Certificates** — Support for self-signed and private CA certificates
-- **Loopback by default** — The unauthenticated local proxy listens on `127.0.0.1`; binding it to a non-loopback address requires care.
+- **Custom Certificates** — A PEM CA certificate bundle can be used to verify the server; providing it replaces the built-in Mozilla roots.
+- **Loopback only** — The unauthenticated local proxy accepts loopback `--bind` addresses only; non-loopback addresses are rejected.
 
 ### Server Status
 
@@ -86,7 +86,7 @@ The client uses TLS 1.3 and offers `X25519MLKEM768` first. The server must suppo
 **Connection flow**:
 1. **TCP Connection** — Client connects to server on configured port (default 443)
 2. **TLS 1.3 Handshake** — Offers X25519MLKEM768 first; the negotiated group depends on server support
-3. **Certificate Verification** — Server certificate is verified against trusted roots (Mozilla roots or custom `--server-cert`)
+3. **Certificate Verification** — Server certificate is verified against the built-in Mozilla roots, or exclusively against the CA certificates in a custom `--server-cert` PEM file
 4. **Encrypted Channel** — The TLS 1.3 record layer provides authenticated encryption (AES-256-GCM or ChaCha20-Poly1305)
 
 ### Application Layer: TCP Destination Protocol
@@ -143,7 +143,8 @@ Over the encrypted TLS channel, the client sends one TCP destination request:
 ### Prerequisites
 
 - [Rust toolchain](https://rustup.rs/) (edition 2024)
-- A compatible VPN server implementing the application protocol above (not included yet).
+
+A compatible server implementing the application protocol above is required to complete remote requests, but is not needed to compile the client.
 
 ### Compile the Client
 
@@ -160,13 +161,13 @@ cargo build --release
 # With custom server port
 ./target/release/vpn-client --port 1080 --server-domain vpn.example.com --server-port 8443
 
-# With custom server certificate
-./target/release/vpn-client --port 1080 --server-domain vpn.example.com --server-cert server.pem
+# With a custom CA certificate bundle (replaces the Mozilla roots)
+./target/release/vpn-client --port 1080 --server-domain vpn.example.com --server-cert server-ca.pem
 ```
 
 Configure applications to use a SOCKS5 proxy at `127.0.0.1:1080`. Only TCP `CONNECT` is supported; SOCKS5 `BIND`, `UDP ASSOCIATE`, and system-wide TUN routing are not implemented. Until a compatible server is available, the proxy will start locally but cannot complete remote requests.
 
-The local proxy uses no SOCKS authentication and rejects non-loopback `--bind` addresses, so it cannot be exposed to other machines through this option.
+The local proxy uses no SOCKS authentication and rejects non-loopback `--bind` addresses. It is therefore limited to local applications and cannot be exposed to other machines through this option.
 
 ### Run Tests
 
