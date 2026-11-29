@@ -16,6 +16,10 @@ target/
 # Internal context documentation (not for public repo)
 CONTEXT.md
 
+# Local Ponytail instructions
+AGENTS.md
+.agents/skills/ponytail/*.md
+
 # Secrets and sensitive files
 *.pem
 *.key

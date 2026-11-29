@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 # Asynchronous runtime for non-blocking I/O operations
 tokio = { version = "1", features = ["net", "io-util", "macros", "rt-multi-thread", "time", "sync"] }
+tokio-rustls = "0.26"
 
 # TLS 1.3 client for secure transport layer.
 # Keep the default backend (aws-lc-rs): it offers the post-quantum key exchange X25519MLKEM768, the "ring" feature does not.
