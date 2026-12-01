@@ -79,9 +79,9 @@ impl Socks5Proxy {
                 bail!("timed out connecting to VPN server");
             }
             Ok(Ok(stream)) => stream,
-            Ok(Err(ConnectError::Rejected(status))) => {
-                write_reply(&mut client, status).await?;
-                return Ok(());
+            Ok(Err(ConnectError::Rejected(reason))) => {
+                write_reply(&mut client, STATUS_GENERAL_FAILURE).await?;
+                bail!("VPN server rejected destination: {reason}");
             }
             Ok(Err(ConnectError::Failed(error))) => {
                 write_reply(&mut client, STATUS_GENERAL_FAILURE).await?;
@@ -214,6 +214,7 @@ mod tests {
     };
 
     use anyhow::{Context, Result};
+    use ftls_lib::message::{AddressType, Message, Transport};
     use rcgen::generate_simple_self_signed;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -385,12 +386,18 @@ mod tests {
         let tunnel_task = tokio::spawn(async move {
             let (tcp, _) = tunnel_listener.accept().await?;
             let mut tls = tls_acceptor.accept(tcp).await?;
-            let mut request = vec![0_u8; 7 + 1 + 1 + 11 + 2];
-            tls.read_exact(&mut request).await?;
-            let mut expected = b"PQVPN\x01\x01\x03\x0bexample.com".to_vec();
-            expected.extend_from_slice(&80_u16.to_be_bytes());
-            assert_eq!(request, expected);
-            tls.write_all(&[0]).await?;
+            assert_eq!(
+                Message::from_async_io(&mut tls).await?,
+                Message::Hello {
+                    version: [0, 1, 0],
+                    transport: Transport::SOCKS,
+                }
+            );
+            assert_eq!(
+                Message::from_async_io(&mut tls).await?,
+                Message::Destination(AddressType::DOMAIN, "example.com".to_owned(), 80)
+            );
+            tls.write_all(&Message::Start.to_bytes()?).await?;
             let mut payload = [0_u8; 4];
             tls.read_exact(&mut payload).await?;
             tls.write_all(&payload).await?;

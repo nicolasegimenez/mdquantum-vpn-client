@@ -1,10 +1,8 @@
 use std::{fmt, sync::Arc};
 
-use anyhow::{Context, Error, Result};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use anyhow::{Context, Error, Result, anyhow};
+use ftls_lib::message::Message;
+use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
@@ -17,17 +15,14 @@ use crate::types::Destination;
 #[derive(Debug)]
 pub(crate) enum ConnectError {
     Failed(Error),
-    Rejected(u8),
+    Rejected(String),
 }
 
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Failed(error) => write!(f, "{error:#}"),
-            Self::Rejected(status) => write!(
-                f,
-                "VPN server rejected the destination (SOCKS5 status {status})"
-            ),
+            Self::Rejected(reason) => write!(f, "VPN server rejected the destination: {reason}"),
         }
     }
 }
@@ -66,22 +61,25 @@ impl Server {
             .with_context(|| format!("establishing TLS with {}", self.domain))
             .map_err(ConnectError::Failed)?;
 
-        let request = destination
-            .encode_open_request()
-            .map_err(ConnectError::Failed)?;
-        tls.write_all(&request)
-            .await
-            .context("sending destination request to VPN server")
-            .map_err(ConnectError::Failed)?;
+        for message in destination.open_messages().map_err(ConnectError::Failed)? {
+            tls.write_all(&message.to_bytes().map_err(ConnectError::Failed)?)
+                .await
+                .context("sending destination request to VPN server")
+                .map_err(ConnectError::Failed)?;
+        }
 
-        // The server replies with one SOCKS5 REP status byte; zero permits streaming.
-        let mut status = [0_u8; 1];
-        tls.read_exact(&mut status)
+        let response = Message::from_async_io(&mut tls)
             .await
-            .context("reading destination status from VPN server")
+            .context("reading destination response from VPN server")
             .map_err(ConnectError::Failed)?;
-        if status[0] != 0 {
-            return Err(ConnectError::Rejected(status[0]));
+        match response {
+            Message::Start => {}
+            Message::Error(reason) => return Err(ConnectError::Rejected(reason)),
+            other => {
+                return Err(ConnectError::Failed(anyhow!(
+                    "unexpected response from VPN server: {other:?}"
+                )));
+            }
         }
 
         debug!(destination = ?destination, "VPN server accepted TCP destination");
