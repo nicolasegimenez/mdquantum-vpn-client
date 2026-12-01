@@ -1,20 +1,29 @@
 //! Post-Quantum VPN Client
 //!
-//! Skeleton: it checks its arguments and builds the TLS client configuration,
-//! then stops with an error. No tunnel is started yet (see `README.md`).
+//! SOCKS5 TCP proxy client that forwards connections through a TLS tunnel.
 //!
-//! Post-quantum security comes from TLS 1.3 itself: the default rustls backend
-//! offers the hybrid key exchange X25519MLKEM768 (X25519 + ML-KEM-768) first.
+//! The client offers X25519MLKEM768 (X25519 + ML-KEM-768) first, but post-quantum
+//! key exchange applies only if the server negotiates that group; TLS 1.3 alone
+//! does not guarantee it.
 //!
 //! # Usage
 //!
 //! ```text
-//! vpn-client --port 1080 --server-domain vpn.example.com
-//! vpn-client --port 1080 --server-domain vpn.example.com --server-port 8443
-//! vpn-client --port 1080 --server-domain vpn.example.com --server-cert server.pem
+//! vpn-client --server-domain vpn.example.com
+//! vpn-client --server-domain vpn.example.com --server-port 8443
+//! vpn-client --server-domain vpn.example.com --server-cert server.pem
+//! vpn-client --server-domain vpn.example.com --bind 127.0.0.1 --port 1080
 //! ```
 
-use std::path::{Path, PathBuf};
+mod server;
+mod socks5;
+mod types;
+
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -22,12 +31,18 @@ use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
+use server::Server;
+use socks5::Socks5Proxy;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-/// Post-quantum VPN client (skeleton: no tunnel is started yet)
+/// SOCKS5 TCP proxy client that forwards traffic through a TLS tunnel.
 #[derive(Parser, Debug)]
 struct CliArgs {
+    /// Loopback IP address on which to listen; non-loopback addresses are rejected.
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: IpAddr,
+
     /// SOCKS5 proxy port to listen on for incoming connections.
     #[arg(short, long, default_value = "1080", value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
@@ -62,7 +77,9 @@ fn load_roots(server_cert: Option<&Path>) -> Result<RootCertStore> {
             info!("Loading custom server certificate: {:?}", path);
             let reading = || format!("reading {}", path.display());
             for cert in CertificateDer::pem_file_iter(path).with_context(reading)? {
-                roots.add(cert.with_context(reading)?).with_context(reading)?;
+                roots
+                    .add(cert.with_context(reading)?)
+                    .with_context(reading)?;
             }
             if roots.is_empty() {
                 bail!("no certificate found in {}", path.display());
@@ -81,16 +98,33 @@ async fn main() -> Result<()> {
         .init();
 
     let args = CliArgs::parse();
+    ensure_loopback_bind(args.bind)?;
 
-    info!("Initializing Post-Quantum VPN Client");
-    info!("Target server: {}:{}", args.server_domain.to_str(), args.server_port);
-    info!("SOCKS5 proxy port: {}", args.port);
+    info!("Initializing VPN client");
+    info!(
+        "Target server: {}:{}",
+        args.server_domain.to_str(),
+        args.server_port
+    );
+    info!("SOCKS5 proxy: {}:{}", args.bind, args.port);
 
-    let _config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_root_certificates(load_roots(args.server_cert.as_deref())?)
         .with_no_client_auth();
 
-    bail!("not implemented: no tunnel is started yet")
+    let server = Arc::new(Server::new(
+        args.server_domain.to_str().into_owned(),
+        args.server_port,
+        config,
+    )?);
+    Socks5Proxy::new(server, args.bind, args.port).run().await
+}
+
+fn ensure_loopback_bind(bind: IpAddr) -> Result<()> {
+    if !bind.is_loopback() {
+        bail!("--bind must be a loopback address because SOCKS5 authentication is not supported");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -109,9 +143,21 @@ mod tests {
     }
 
     #[test]
+    fn unauthenticated_proxy_only_accepts_loopback_bind_addresses() {
+        assert!(ensure_loopback_bind("127.0.0.1".parse().unwrap()).is_ok());
+        assert!(ensure_loopback_bind("::1".parse().unwrap()).is_ok());
+        assert!(ensure_loopback_bind("192.0.2.1".parse().unwrap()).is_err());
+    }
+
+    #[test]
     fn server_cert_replaces_the_public_roots() {
         let two_certs: String = ["a.test", "b.test"]
-            .map(|name| rcgen::generate_simple_self_signed([name.to_owned()]).unwrap().cert.pem())
+            .map(|name| {
+                rcgen::generate_simple_self_signed([name.to_owned()])
+                    .unwrap()
+                    .cert
+                    .pem()
+            })
             .concat();
         let path = std::env::temp_dir().join(format!("vpn-client-test-{}.pem", std::process::id()));
         std::fs::write(&path, two_certs).unwrap();
@@ -119,7 +165,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(roots.unwrap().len(), 2);
-        assert_eq!(load_roots(None).unwrap().len(), webpki_roots::TLS_SERVER_ROOTS.len());
+        assert_eq!(
+            load_roots(None).unwrap().len(),
+            webpki_roots::TLS_SERVER_ROOTS.len()
+        );
         // A file without any certificate is an error, not an empty trust list.
         assert!(load_roots(Some(Path::new("Cargo.toml"))).is_err());
     }
