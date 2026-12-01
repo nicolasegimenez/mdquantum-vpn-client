@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 use anyhow::{Result, bail};
+use ftls_lib::message::{AddressType, Message, Transport};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DestinationHost {
@@ -15,33 +16,30 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
-    pub(crate) fn encode_open_request(&self) -> Result<Vec<u8>> {
+    pub(crate) fn open_messages(&self) -> Result<[Message; 2]> {
         if self.port == 0 {
             bail!("destination port cannot be zero");
         }
 
-        let mut request = b"PQVPN\x01\x01".to_vec();
-        match &self.host {
-            DestinationHost::Ip(IpAddr::V4(address)) => {
-                request.push(1);
-                request.extend_from_slice(&address.octets());
-            }
+        let (address_type, address) = match &self.host {
+            DestinationHost::Ip(IpAddr::V4(address)) => (AddressType::IP, address.to_string()),
             DestinationHost::Domain(domain) => {
                 let bytes = domain.as_bytes();
                 if bytes.is_empty() || bytes.len() > u8::MAX as usize {
                     bail!("domain must contain between 1 and 255 bytes");
                 }
-                request.push(3);
-                request.push(bytes.len() as u8);
-                request.extend_from_slice(bytes);
+                (AddressType::DOMAIN, domain.clone())
             }
-            DestinationHost::Ip(IpAddr::V6(address)) => {
-                request.push(4);
-                request.extend_from_slice(&address.octets());
-            }
-        }
-        request.extend_from_slice(&self.port.to_be_bytes());
-        Ok(request)
+            DestinationHost::Ip(IpAddr::V6(address)) => (AddressType::IP, address.to_string()),
+        };
+
+        Ok([
+            Message::Hello {
+                version: [0, 1, 0],
+                transport: Transport::SOCKS,
+            },
+            Message::Destination(address_type, address, self.port),
+        ])
     }
 }
 
@@ -49,17 +47,25 @@ impl Destination {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    use ftls_lib::message::{AddressType, Message, Transport};
+
     use super::{Destination, DestinationHost};
 
     #[test]
-    fn encodes_domain_and_ip_destinations_in_socks_address_format() {
+    fn encodes_ftls_handshake_and_domain_or_ip_destinations() {
         let domain = Destination {
             host: DestinationHost::Domain("example.com".to_owned()),
             port: 443,
         };
         assert_eq!(
-            domain.encode_open_request().unwrap(),
-            b"PQVPN\x01\x01\x03\x0bexample.com\x01\xbb"
+            domain.open_messages().unwrap(),
+            [
+                Message::Hello {
+                    version: [0, 1, 0],
+                    transport: Transport::SOCKS,
+                },
+                Message::Destination(AddressType::DOMAIN, "example.com".to_owned(), 443),
+            ]
         );
 
         let ipv4 = Destination {
@@ -67,15 +73,18 @@ mod tests {
             port: 80,
         };
         assert_eq!(
-            ipv4.encode_open_request().unwrap(),
-            b"PQVPN\x01\x01\x01\xc0\x00\x02\x01\x00\x50"
+            ipv4.open_messages().unwrap()[1],
+            Message::Destination(AddressType::IP, "192.0.2.1".to_owned(), 80)
         );
 
         let ipv6 = Destination {
             host: DestinationHost::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
             port: 80,
         };
-        assert_eq!(ipv6.encode_open_request().unwrap()[7], 4);
+        assert_eq!(
+            ipv6.open_messages().unwrap()[1],
+            Message::Destination(AddressType::IP, "::1".to_owned(), 80)
+        );
     }
 
     #[test]
@@ -93,8 +102,8 @@ mod tests {
             port: 0,
         };
 
-        assert!(empty_domain.encode_open_request().is_err());
-        assert!(long_domain.encode_open_request().is_err());
-        assert!(zero_port.encode_open_request().is_err());
+        assert!(empty_domain.open_messages().is_err());
+        assert!(long_domain.open_messages().is_err());
+        assert!(zero_port.open_messages().is_err());
     }
 }
